@@ -372,8 +372,12 @@ export function buildMockCandidatePullRequest(
 }
 
 export interface MockComparison {
-  // Release SHA => the commits it does not contain, oldest first.
+  // Release SHA => the commits it does not contain, oldest first. A release
+  // missing here has too many to list.
   unreleasedByRelease: Record<string, string[]>;
+  // Release SHA => the files changed since it. A release missing here has
+  // more changed files than the comparison lists.
+  filesByRelease?: Record<string, string[]>;
   // Commits `commitsBySha` can fetch beyond the walked history, newest first.
   bySha?: Commit[];
 }
@@ -393,11 +397,10 @@ export function mockCommits(
       yield commit;
     }
   }
-  sandbox
-    .stub(github, 'commitShasBetween')
-    .callsFake(async (baseSha: string) =>
-      comparison?.unreleasedByRelease[baseSha]?.slice()
-    );
+  sandbox.stub(github, 'compareCommits').callsFake(async (baseSha: string) => ({
+    shas: comparison?.unreleasedByRelease[baseSha]?.slice(),
+    files: comparison?.filesByRelease?.[baseSha]?.slice(),
+  }));
   sandbox
     .stub(github, 'commitsBySha')
     .callsFake(async (shas: string[]) =>

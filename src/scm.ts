@@ -21,6 +21,18 @@ import {Release} from './release';
 import {GitHubFileContents} from '@google-automations/git-file-utils';
 import {PullRequestOverflowHandler} from './util/pull-request-overflow-handler';
 
+/**
+ * What a comparison of a base commit with a head commit holds.
+ */
+export interface CommitComparison {
+  // The commits reachable from the head but not from the base, oldest first;
+  // `undefined` when there are too many to list or the listing is incomplete.
+  shas?: string[];
+  // Every file the comparison changes, including the old name of a renamed
+  // file; `undefined` when the list may be cut short.
+  files?: string[];
+}
+
 export interface ScmFileDiff {
   readonly mode: '100644' | '100755' | '040000' | '160000' | '120000';
   readonly content: string | null;
@@ -116,11 +128,11 @@ export interface Scm {
     options?: ScmCommitIteratorOptions
   ): AsyncGenerator<Commit, void, void>;
   // Optional: without them, releases are judged from the commit walk alone.
-  commitShasBetween?(
+  compareCommits?(
     baseSha: string,
     headSha: string,
     maxResults: number
-  ): Promise<string[] | undefined>;
+  ): Promise<CommitComparison>;
   commitsBySha?(
     shas: string[],
     options?: ScmCommitIteratorOptions
