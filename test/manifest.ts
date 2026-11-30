@@ -2282,6 +2282,128 @@ describe('Manifest', () => {
           'chart 2.0.0',
         ]);
       });
+
+      it('keeps walking for an old empty Release-As commit', async () => {
+        mockReleases(sandbox, github, [appRelease, chartRelease]);
+        // The app's release merged an empty Release-As commit for the chart,
+        // committed before the chart's release and not part of it.
+        mockCommits(
+          sandbox,
+          github,
+          [
+            {
+              sha: 'hhh999',
+              message: 'feat: head feature',
+              files: ['src/head.ts'],
+              parents: ['relapp'],
+            },
+            {
+              sha: 'relapp',
+              message: 'chore: release main',
+              files: ['CHANGELOG.md'],
+              parents: ['relchart', 'emp444'],
+            },
+            {
+              sha: 'relchart',
+              message: 'chore: release main',
+              files: ['charts/x/CHANGELOG.md'],
+              parents: ['zzz000'],
+            },
+            {
+              sha: 'emp444',
+              message: 'chore: release the chart\n\nRelease-As: 2.0.0',
+              files: [],
+              parents: ['zzz000'],
+            },
+            {
+              sha: 'zzz000',
+              message: 'fix: long released',
+              files: ['src/old.ts'],
+              parents: [],
+            },
+          ],
+          {
+            unreleasedByRelease: {relapp: ['hhh999']},
+            filesByRelease: {relchart: ['src/head.ts', 'CHANGELOG.md']},
+          }
+        );
+        const pullRequests = await buildManifest().buildPullRequests();
+        expect(titles(pullRequests).sort()).to.eql([
+          'app 1.2.0',
+          'chart 2.0.0',
+        ]);
+      });
+
+      it('leaves out an empty Release-As commit the release holds', async () => {
+        mockReleases(sandbox, github, [appRelease, chartRelease]);
+        // History has no parents here, so the date-order cutoff at the
+        // chart's release decides, and the empty commit sorts behind it.
+        mockCommits(
+          sandbox,
+          github,
+          [
+            {
+              sha: 'hhh999',
+              message: 'feat: head feature',
+              files: ['src/head.ts'],
+            },
+            {
+              sha: 'relchart',
+              message: 'chore: release main',
+              files: ['charts/x/CHANGELOG.md'],
+            },
+            {
+              sha: 'emp444',
+              message: 'chore: release the chart\n\nRelease-As: 2.0.0',
+              files: [],
+            },
+            {
+              sha: 'relapp',
+              message: 'chore: release main',
+              files: ['CHANGELOG.md'],
+            },
+          ],
+          {
+            unreleasedByRelease: {relapp: ['emp444', 'relchart', 'hhh999']},
+            filesByRelease: {relchart: ['src/head.ts']},
+          }
+        );
+        const pullRequests = await buildManifest().buildPullRequests();
+        expect(titles(pullRequests)).to.eql(['app 1.2.0']);
+      });
+
+      it('accepts a package path that ends with a slash', async () => {
+        mockReleases(sandbox, github, [appRelease, chartRelease]);
+        mockCommits(
+          sandbox,
+          github,
+          [chartTweak, merge, appReleaseCommit, branchFeature, releasedFix],
+          {
+            unreleasedByRelease: {
+              relapp: appUnreleased,
+              relchart: ['cht333'],
+            },
+          }
+        );
+        const manifest = new Manifest(
+          github,
+          'main',
+          {
+            '.': {
+              releaseType: 'simple',
+              component: 'app',
+              excludePaths: ['charts'],
+            },
+            'charts/x/': {releaseType: 'simple', component: 'chart'},
+          },
+          {'.': Version.parse('1.1.0'), 'charts/x/': Version.parse('1.0.0')}
+        );
+        const pullRequests = await manifest.buildPullRequests();
+        expect(titles(pullRequests).sort()).to.eql([
+          'app 1.2.0',
+          'chart 1.0.1',
+        ]);
+      });
     });
 
     describe('with history that ends before ancestry resolves', () => {

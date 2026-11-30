@@ -673,7 +673,8 @@ export class Manifest {
     // here are judged from the walk.
     let judgments: Record<string, PathJudgment> = {};
     // Whether any path is judged from the walk, which then has to run until
-    // ancestry resolves.
+    // ancestry resolves. An unchanged path is: only the walk finds the empty
+    // commits that can still release it.
     let walkJudges = true;
     // Unreleased commits the walk has not reached yet.
     const unwalked = new Set<string>();
@@ -691,7 +692,7 @@ export class Manifest {
           judgments = await this.judgePaths(releaseShasByPath, commit.sha);
         }
         walkJudges = Object.keys(this.repositoryConfig).some(
-          path => !judgments[path]
+          path => !judgments[path]?.unreleased
         );
         for (const judgment of Object.values(judgments)) {
           judgment.unreleased?.forEach(sha => unwalked.add(sha));
@@ -796,8 +797,11 @@ export class Manifest {
     const ancestryResolved = ancestry.isComplete();
     let commitsPerPath: Record<string, Commit[]> = {};
     for (const path in this.repositoryConfig) {
-      let pathCommits =
-        path === ROOT_PROJECT_PATH ? commits : splitCommits[path] ?? [];
+      // `CommitSplit` keys its paths normalized; a configured path may end
+      // with a slash.
+      const [splitPath] = normalizePaths([path]);
+      const pathCommits =
+        path === ROOT_PROJECT_PATH ? commits : splitCommits[splitPath] ?? [];
       const releaseSha = releaseShasByPath[path];
       const judgment = judgments[path];
       if (judgment?.unreleased) {
@@ -807,14 +811,15 @@ export class Manifest {
         );
         continue;
       }
-      if (judgment) {
-        pathCommits = pathCommits.filter(commit => commit.files?.length === 0);
-      }
-      const unreleased = ancestryResolved
-        ? ancestry.notReleasedBy(pathCommits, releaseSha)
-        : undefined;
-      commitsPerPath[path] =
-        unreleased ?? commitsAfterSha(pathCommits, releaseSha);
+      // Cut at the release before keeping only empty commits: the release
+      // commit itself changes files, and the date-order cutoff needs it.
+      const unreleased =
+        (ancestryResolved
+          ? ancestry.notReleasedBy(pathCommits, releaseSha)
+          : undefined) ?? commitsAfterSha(pathCommits, releaseSha);
+      commitsPerPath[path] = judgment
+        ? unreleased.filter(commit => commit.files?.length === 0)
+        : unreleased;
     }
     const commitExclude = new CommitExclude(this.repositoryConfig);
     commitsPerPath = commitExclude.excludeCommits(commitsPerPath);
@@ -1101,7 +1106,8 @@ export class Manifest {
    */
   private isPathFile(path: string, file: string): boolean {
     const under = (dir: string) => file.startsWith(`${dir}/`);
-    if (path !== ROOT_PROJECT_PATH && !under(path)) {
+    const [packagePath] = normalizePaths([path]);
+    if (path !== ROOT_PROJECT_PATH && !under(packagePath)) {
       return false;
     }
     const excludePaths = normalizePaths(
