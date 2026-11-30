@@ -1902,7 +1902,7 @@ describe('Manifest', () => {
           },
         ]);
         mockCommits(sandbox, github, commits);
-        (github.commitShasBetween as sinon.SinonStub).rejects(
+        (github.compareCommits as sinon.SinonStub).rejects(
           new GitHubAPIError(
             new RequestError('Service Unavailable', 503, {
               response: {headers: {}, status: 503, url: '', data: ''},
@@ -2086,6 +2086,323 @@ describe('Manifest', () => {
         expect(notes).not.to.include('long released');
         expect(readPastStop).to.be.false;
         expect(commitsBySha.called).to.be.false;
+      });
+    });
+
+    describe('with one release past the search depth and another within it', () => {
+      // The shape of openCoreEMR/release-please#18: the app releases often,
+      // the chart rarely, and pull requests merge with merge commits, so the
+      // chart's release falls past the search depth within days. History
+      // lists the app's branch commit after the app's release commit because
+      // it was committed first.
+      const appRelease = {
+        id: 2,
+        sha: 'relapp',
+        tagName: 'app-v1.1.0',
+        url: 'https://github.com/fake-owner/fake-repo/releases/tag/app-v1.1.0',
+      };
+      const chartRelease = {
+        id: 1,
+        sha: 'relchart',
+        tagName: 'chart-v1.0.0',
+        url: 'https://github.com/fake-owner/fake-repo/releases/tag/chart-v1.0.0',
+      };
+      const merge = {
+        sha: 'mrg222',
+        message: 'Merge pull request #2 from fake-owner/feature',
+        files: ['src/feature.ts'],
+      };
+      const appReleaseCommit = {
+        sha: 'relapp',
+        message: 'chore: release main',
+        files: ['CHANGELOG.md'],
+      };
+      const branchFeature = {
+        sha: 'feat111',
+        message: 'feat: branch feature',
+        files: ['src/feature.ts'],
+      };
+      const releasedFix = {
+        sha: 'fix000',
+        message: 'fix: released fix',
+        files: ['src/old.ts'],
+      };
+      const chartTweak = {
+        sha: 'cht333',
+        message: 'fix: chart tweak',
+        files: ['charts/x/values.yaml'],
+      };
+      const appUnreleased = ['feat111', 'mrg222'];
+
+      function buildManifest() {
+        return new Manifest(
+          github,
+          'main',
+          {
+            '.': {
+              releaseType: 'simple',
+              component: 'app',
+              excludePaths: ['charts'],
+            },
+            'charts/x': {releaseType: 'simple', component: 'chart'},
+          },
+          {'.': Version.parse('1.1.0'), 'charts/x': Version.parse('1.0.0')}
+        );
+      }
+
+      function titles(
+        pullRequests: Awaited<ReturnType<Manifest['buildPullRequests']>>
+      ): string[] {
+        return pullRequests.flatMap(pullRequest =>
+          pullRequest.body.releaseData.map(
+            data => `${data.component} ${data.version}`
+          )
+        );
+      }
+
+      it("keeps the other component's comparison", async () => {
+        mockReleases(sandbox, github, [appRelease, chartRelease]);
+        mockCommits(
+          sandbox,
+          github,
+          [merge, appReleaseCommit, branchFeature, releasedFix],
+          {
+            unreleasedByRelease: {relapp: appUnreleased},
+            filesByRelease: {relchart: ['src/feature.ts', 'src/old.ts']},
+          }
+        );
+        const pullRequests = await buildManifest().buildPullRequests();
+        expect(titles(pullRequests)).to.eql(['app 1.2.0']);
+        const notes = pullRequests[0].body.toString();
+        expect(notes).to.include('branch feature');
+        expect(notes).not.to.include('released fix');
+      });
+
+      it('judges a component with changed files from the walk', async () => {
+        mockReleases(sandbox, github, [appRelease, chartRelease]);
+        mockCommits(
+          sandbox,
+          github,
+          [chartTweak, merge, appReleaseCommit, branchFeature, releasedFix],
+          {
+            unreleasedByRelease: {relapp: ['feat111', 'mrg222', 'cht333']},
+            filesByRelease: {relchart: ['charts/x/values.yaml']},
+          }
+        );
+        const pullRequests = await buildManifest().buildPullRequests();
+        expect(titles(pullRequests).sort()).to.eql([
+          'app 1.2.0',
+          'chart 1.0.1',
+        ]);
+      });
+
+      it('judges a component from the walk when its file list may be cut short', async () => {
+        mockReleases(sandbox, github, [appRelease, chartRelease]);
+        // Without a file list, the chart's add-and-revert cannot be told
+        // from a real change.
+        mockCommits(
+          sandbox,
+          github,
+          [chartTweak, merge, appReleaseCommit, branchFeature, releasedFix],
+          {unreleasedByRelease: {relapp: ['feat111', 'mrg222', 'cht333']}}
+        );
+        const pullRequests = await buildManifest().buildPullRequests();
+        expect(titles(pullRequests).sort()).to.eql([
+          'app 1.2.0',
+          'chart 1.0.1',
+        ]);
+      });
+
+      it('skips a component whose changes cancel out', async () => {
+        mockReleases(sandbox, github, [appRelease, chartRelease]);
+        // The chart tweak was reverted, so the comparison changes no chart
+        // file.
+        mockCommits(
+          sandbox,
+          github,
+          [chartTweak, merge, appReleaseCommit, branchFeature, releasedFix],
+          {
+            unreleasedByRelease: {relapp: ['feat111', 'mrg222', 'cht333']},
+            filesByRelease: {relchart: ['src/feature.ts']},
+          }
+        );
+        const pullRequests = await buildManifest().buildPullRequests();
+        expect(titles(pullRequests)).to.eql(['app 1.2.0']);
+      });
+
+      it('ignores files under the exclude-paths of the root component', async () => {
+        mockReleases(sandbox, github, [appRelease, chartRelease]);
+        // The app's experiment was reverted, so only the chart changed. Were
+        // the chart's file counted for the app, the app would be judged from
+        // the walk, which releases the experiment.
+        const appExperiment = {
+          sha: 'exp555',
+          message: 'feat: app experiment',
+          files: ['src/experiment.ts'],
+        };
+        mockCommits(
+          sandbox,
+          github,
+          [
+            appExperiment,
+            chartTweak,
+            merge,
+            appReleaseCommit,
+            branchFeature,
+            releasedFix,
+          ],
+          {
+            unreleasedByRelease: {relchart: ['cht333', 'exp555']},
+            filesByRelease: {relapp: ['charts/x/values.yaml']},
+          }
+        );
+        const pullRequests = await buildManifest().buildPullRequests();
+        expect(titles(pullRequests)).to.eql(['chart 1.0.1']);
+      });
+
+      it('releases an unchanged component from an empty Release-As commit', async () => {
+        mockReleases(sandbox, github, [appRelease, chartRelease]);
+        const releaseAs = {
+          sha: 'emp444',
+          message: 'chore: release the chart\n\nRelease-As: 2.0.0',
+          files: [],
+        };
+        mockCommits(
+          sandbox,
+          github,
+          [releaseAs, merge, appReleaseCommit, branchFeature, releasedFix],
+          {
+            unreleasedByRelease: {relapp: ['feat111', 'mrg222', 'emp444']},
+            filesByRelease: {relchart: ['src/feature.ts']},
+          }
+        );
+        const pullRequests = await buildManifest().buildPullRequests();
+        expect(titles(pullRequests).sort()).to.eql([
+          'app 1.2.0',
+          'chart 2.0.0',
+        ]);
+      });
+
+      it('keeps walking for an old empty Release-As commit', async () => {
+        mockReleases(sandbox, github, [appRelease, chartRelease]);
+        // The app's release merged an empty Release-As commit for the chart,
+        // committed before the chart's release and not part of it.
+        mockCommits(
+          sandbox,
+          github,
+          [
+            {
+              sha: 'hhh999',
+              message: 'feat: head feature',
+              files: ['src/head.ts'],
+              parents: ['relapp'],
+            },
+            {
+              sha: 'relapp',
+              message: 'chore: release main',
+              files: ['CHANGELOG.md'],
+              parents: ['relchart', 'emp444'],
+            },
+            {
+              sha: 'relchart',
+              message: 'chore: release main',
+              files: ['charts/x/CHANGELOG.md'],
+              parents: ['zzz000'],
+            },
+            {
+              sha: 'emp444',
+              message: 'chore: release the chart\n\nRelease-As: 2.0.0',
+              files: [],
+              parents: ['zzz000'],
+            },
+            {
+              sha: 'zzz000',
+              message: 'fix: long released',
+              files: ['src/old.ts'],
+              parents: [],
+            },
+          ],
+          {
+            unreleasedByRelease: {relapp: ['hhh999']},
+            filesByRelease: {relchart: ['src/head.ts', 'CHANGELOG.md']},
+          }
+        );
+        const pullRequests = await buildManifest().buildPullRequests();
+        expect(titles(pullRequests).sort()).to.eql([
+          'app 1.2.0',
+          'chart 2.0.0',
+        ]);
+      });
+
+      it('leaves out an empty Release-As commit the release holds', async () => {
+        mockReleases(sandbox, github, [appRelease, chartRelease]);
+        // History has no parents here, so the date-order cutoff at the
+        // chart's release decides, and the empty commit sorts behind it.
+        mockCommits(
+          sandbox,
+          github,
+          [
+            {
+              sha: 'hhh999',
+              message: 'feat: head feature',
+              files: ['src/head.ts'],
+            },
+            {
+              sha: 'relchart',
+              message: 'chore: release main',
+              files: ['charts/x/CHANGELOG.md'],
+            },
+            {
+              sha: 'emp444',
+              message: 'chore: release the chart\n\nRelease-As: 2.0.0',
+              files: [],
+            },
+            {
+              sha: 'relapp',
+              message: 'chore: release main',
+              files: ['CHANGELOG.md'],
+            },
+          ],
+          {
+            unreleasedByRelease: {relapp: ['emp444', 'relchart', 'hhh999']},
+            filesByRelease: {relchart: ['src/head.ts']},
+          }
+        );
+        const pullRequests = await buildManifest().buildPullRequests();
+        expect(titles(pullRequests)).to.eql(['app 1.2.0']);
+      });
+
+      it('accepts a package path that ends with a slash', async () => {
+        mockReleases(sandbox, github, [appRelease, chartRelease]);
+        mockCommits(
+          sandbox,
+          github,
+          [chartTweak, merge, appReleaseCommit, branchFeature, releasedFix],
+          {
+            unreleasedByRelease: {
+              relapp: appUnreleased,
+              relchart: ['cht333'],
+            },
+          }
+        );
+        const manifest = new Manifest(
+          github,
+          'main',
+          {
+            '.': {
+              releaseType: 'simple',
+              component: 'app',
+              excludePaths: ['charts'],
+            },
+            'charts/x/': {releaseType: 'simple', component: 'chart'},
+          },
+          {'.': Version.parse('1.1.0'), 'charts/x/': Version.parse('1.0.0')}
+        );
+        const pullRequests = await manifest.buildPullRequests();
+        expect(titles(pullRequests).sort()).to.eql([
+          'app 1.2.0',
+          'chart 1.0.1',
+        ]);
       });
     });
 

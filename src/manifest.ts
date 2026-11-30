@@ -13,7 +13,7 @@
 // limitations under the License.
 
 import {ChangelogSection} from './changelog-notes';
-import {Scm, ScmRelease, ScmTag} from './scm';
+import {CommitComparison, Scm, ScmRelease, ScmTag} from './scm';
 import {Version, VersionsMap} from './version';
 import {Commit, parseConventionalCommits} from './commit';
 import {PullRequest} from './pull-request';
@@ -49,6 +49,16 @@ import {
 import {signoffCommitMessage} from './util/signoff-commit-message';
 import {CommitExclude} from './util/commit-exclude';
 import {ReleaseAncestry} from './util/release-ancestry';
+import {normalizePaths} from './util/commit-utils';
+
+/**
+ * How a path's unreleased commits are judged from a comparison of its
+ * release with the head: by the commits the comparison lists, or, when it
+ * lists none, as unchanged because no file under the path changed.
+ */
+interface PathJudgment {
+  unreleased?: string[];
+}
 
 type ExtraGenericFile = {
   type: 'generic';
@@ -655,12 +665,17 @@ export class Manifest {
     // History arrives in committer-date order, so reaching every release
     // commit does not mean every unreleased commit has been seen.
     const ancestry = new ReleaseAncestry(releaseShas);
-    // Release SHA => the commits it does not contain, compared from the head
-    // the walk starts at. Proving ancestry by walking can take far more
-    // commits than the search depth: a branch cut long before the last
-    // release keeps its old dates, and only reading back to its branch point
-    // shows that it is not in the release.
-    let unreleasedByRelease: Map<string, string[]> | undefined;
+    // Path => how its unreleased commits are judged, from comparing its
+    // release with the head the walk starts at. Proving ancestry by walking
+    // can take far more commits than the search depth: a branch cut long
+    // before the last release keeps its old dates, and only reading back to
+    // its branch point shows that it is not in the release. Paths missing
+    // here are judged from the walk.
+    let judgments: Record<string, PathJudgment> = {};
+    // Whether any path is judged from the walk, which then has to run until
+    // ancestry resolves. An unchanged path is: only the walk finds the empty
+    // commits that can still release it.
+    let walkJudges = true;
     // Unreleased commits the walk has not reached yet.
     const unwalked = new Set<string>();
     const canCompare =
@@ -673,18 +688,20 @@ export class Manifest {
     for await (const commit of commitGenerator) {
       if (isHead) {
         isHead = false;
-        unreleasedByRelease = canCompare
-          ? await this.compareReleases(releaseShas, commit.sha)
-          : undefined;
-        for (const shas of unreleasedByRelease?.values() ?? []) {
-          shas.forEach(sha => unwalked.add(sha));
+        if (canCompare) {
+          judgments = await this.judgePaths(releaseShasByPath, commit.sha);
+        }
+        walkJudges = Object.keys(this.repositoryConfig).some(
+          path => !judgments[path]?.unreleased
+        );
+        for (const judgment of Object.values(judgments)) {
+          judgment.unreleased?.forEach(sha => unwalked.add(sha));
         }
       }
       // Judge before the visit: this commit is still unwalked, so an
       // unreleased commit keeps the walk going until it is collected.
-      const unreleasedRemain = unreleasedByRelease
-        ? unwalked.size > 0
-        : !ancestry.isComplete();
+      const unreleasedRemain =
+        unwalked.size > 0 || (walkJudges && !ancestry.isComplete());
       unwalked.delete(commit.sha);
       ancestry.visit(commit);
       if (releaseShas.has(commit.sha)) {
@@ -770,23 +787,39 @@ export class Manifest {
     });
     const splitCommits = cs.split(commits);
 
-    // limit paths to ones since the last release. Without a comparison,
+    // limit paths to ones since the last release. A path whose comparison
+    // listed its unreleased commits takes exactly those. A path whose
+    // comparison changed no file of its own can only be released by a commit
+    // that changes no files, such as an empty `Release-As` commit. Otherwise,
     // filter by ancestry only when the walk resolved it; a walk that stopped
     // early (configured last release, bootstrap, search depth) keeps the
     // date-order cutoff.
     const ancestryResolved = ancestry.isComplete();
     let commitsPerPath: Record<string, Commit[]> = {};
     for (const path in this.repositoryConfig) {
+      // `CommitSplit` keys its paths normalized; a configured path may end
+      // with a slash.
+      const [splitPath] = normalizePaths([path]);
       const pathCommits =
-        path === ROOT_PROJECT_PATH ? commits : splitCommits[path] ?? [];
+        path === ROOT_PROJECT_PATH ? commits : splitCommits[splitPath] ?? [];
       const releaseSha = releaseShasByPath[path];
-      const unreleased = unreleasedByRelease
-        ? notReleasedPerComparison(pathCommits, unreleasedByRelease, releaseSha)
-        : ancestryResolved
-        ? ancestry.notReleasedBy(pathCommits, releaseSha)
-        : undefined;
-      commitsPerPath[path] =
-        unreleased ?? commitsAfterSha(pathCommits, releaseShasByPath[path]);
+      const judgment = judgments[path];
+      if (judgment?.unreleased) {
+        const shas = new Set(judgment.unreleased);
+        commitsPerPath[path] = pathCommits.filter(commit =>
+          shas.has(commit.sha)
+        );
+        continue;
+      }
+      // Cut at the release before keeping only empty commits: the release
+      // commit itself changes files, and the date-order cutoff needs it.
+      const unreleased =
+        (ancestryResolved
+          ? ancestry.notReleasedBy(pathCommits, releaseSha)
+          : undefined) ?? commitsAfterSha(pathCommits, releaseSha);
+      commitsPerPath[path] = judgment
+        ? unreleased.filter(commit => commit.files?.length === 0)
+        : unreleased;
     }
     const commitExclude = new CommitExclude(this.repositoryConfig);
     commitsPerPath = commitExclude.excludeCommits(commitsPerPath);
@@ -1006,43 +1039,81 @@ export class Manifest {
   }
 
   /**
-   * For each release, the SHAs of the commits reachable from `headSha` that
-   * it does not contain, or `undefined` when any comparison is unavailable.
+   * Judge each path from a comparison of its release with `headSha`. A path
+   * whose comparison lists the commits its release lacks is judged by that
+   * list. A path whose comparison lists too many commits but changes none of
+   * its files is judged unchanged. Any other path, and every path when the
+   * SCM cannot compare, is left out, to be judged from the commit walk.
    */
-  private async compareReleases(
-    releaseShas: Set<string>,
+  private async judgePaths(
+    releaseShasByPath: Record<string, string>,
     headSha: string
-  ): Promise<Map<string, string[]> | undefined> {
-    if (!this.github.commitShasBetween || !this.github.commitsBySha) {
-      return undefined;
+  ): Promise<Record<string, PathJudgment>> {
+    const judgments: Record<string, PathJudgment> = {};
+    if (!this.github.compareCommits || !this.github.commitsBySha) {
+      return judgments;
     }
-    const unreleasedByRelease = new Map<string, string[]>();
-    for (const releaseSha of releaseShas) {
-      let shas: string[] | undefined;
-      try {
-        shas = await this.github.commitShasBetween(
-          releaseSha,
-          headSha,
-          this.commitSearchDepth
-        );
-      } catch (e) {
-        if (!(e instanceof GitHubAPIError)) {
-          throw e;
+    const comparisons = new Map<string, CommitComparison>();
+    for (const path in this.repositoryConfig) {
+      const releaseSha = releaseShasByPath[path];
+      if (!releaseSha) {
+        continue;
+      }
+      let comparison = comparisons.get(releaseSha);
+      if (!comparison) {
+        try {
+          comparison = await this.github.compareCommits(
+            releaseSha,
+            headSha,
+            this.commitSearchDepth
+          );
+        } catch (e) {
+          if (!(e instanceof GitHubAPIError)) {
+            throw e;
+          }
+          this.logger.warn(`Compare failed: ${e.message}`);
+          comparison = {};
         }
-        this.logger.warn(`Compare failed: ${e.message}`);
+        comparisons.set(releaseSha, comparison);
+        if (comparison.shas) {
+          this.logger.info(
+            `Found ${comparison.shas.length} commits since release ${releaseSha}`
+          );
+        }
       }
-      if (!shas) {
-        this.logger.warn(
-          `Could not compare ${releaseSha}...${headSha}, judging releases from the commit walk`
+      if (comparison.shas) {
+        judgments[path] = {unreleased: comparison.shas};
+      } else if (
+        comparison.files &&
+        !comparison.files.some(file => this.isPathFile(path, file))
+      ) {
+        this.logger.info(
+          `No files changed under ${path} since release ${releaseSha}`
         );
-        return undefined;
+        judgments[path] = {};
+      } else {
+        this.logger.warn(
+          `Could not compare ${releaseSha}...${headSha}, judging ${path} from the commit walk`
+        );
       }
-      this.logger.info(
-        `Found ${shas.length} commits since release ${releaseSha}`
-      );
-      unreleasedByRelease.set(releaseSha, shas);
     }
-    return unreleasedByRelease;
+    return judgments;
+  }
+
+  /**
+   * Whether a change to `file` counts toward the package at `path`, the way
+   * splitting and `exclude-paths` count a commit's files.
+   */
+  private isPathFile(path: string, file: string): boolean {
+    const under = (dir: string) => file.startsWith(`${dir}/`);
+    const [packagePath] = normalizePaths([path]);
+    if (path !== ROOT_PROJECT_PATH && !under(packagePath)) {
+      return false;
+    }
+    const excludePaths = normalizePaths(
+      this.repositoryConfig[path].excludePaths ?? []
+    );
+    return !excludePaths.some(under);
   }
 
   /**
@@ -1959,25 +2030,6 @@ function hasAllLabels(expected: string[], existing: string[]): boolean {
     }
   }
   return true;
-}
-
-/**
- * The commits the release at `releaseSha` does not contain, per the
- * comparison. With no release, every commit is unreleased.
- */
-function notReleasedPerComparison(
-  commits: Commit[],
-  unreleasedByRelease: Map<string, string[]>,
-  releaseSha: string | undefined
-): Commit[] {
-  const unreleased = releaseSha
-    ? unreleasedByRelease.get(releaseSha)
-    : undefined;
-  if (!unreleased) {
-    return commits;
-  }
-  const shas = new Set(unreleased);
-  return commits.filter(commit => shas.has(commit.sha));
 }
 
 function commitsAfterSha(commits: Commit[], lastReleaseSha: string) {

@@ -641,11 +641,17 @@ describe('GitHub', () => {
     });
   });
 
-  describe('commitShasBetween', () => {
+  describe('compareCommits', () => {
     const compare = '/repos/fake/fake/compare/abc123...def456';
-    const page = (start: number, count: number, totalCommits: number) => ({
+    const page = (
+      start: number,
+      count: number,
+      totalCommits: number,
+      files: {filename: string; previous_filename?: string}[] = []
+    ) => ({
       total_commits: totalCommits,
       commits: [...Array(count).keys()].map(i => ({sha: `c${start + i}`})),
+      files,
     });
 
     it('lists the commits on every page', async () => {
@@ -654,24 +660,51 @@ describe('GitHub', () => {
         .reply(200, page(0, 100, 101))
         .get(`${compare}?per_page=100&page=2`)
         .reply(200, page(100, 1, 101));
-      const shas = await github.commitShasBetween('abc123', 'def456', 500);
+      const {shas} = await github.compareCommits('abc123', 'def456', 500);
       expect(shas).lengthOf(101);
       expect(shas?.[0]).to.eql('c0');
       expect(shas?.[100]).to.eql('c100');
       req.done();
     });
 
-    it('gives up when there are more commits than asked for', async () => {
+    it('gives up listing when there are more commits than asked for', async () => {
       req.get(`${compare}?per_page=100&page=1`).reply(200, page(0, 100, 501));
-      const shas = await github.commitShasBetween('abc123', 'def456', 500);
+      const {shas} = await github.compareCommits('abc123', 'def456', 500);
       expect(shas).to.be.undefined;
       req.done();
     });
 
-    it('gives up when the pages end before every commit is listed', async () => {
+    it('gives up listing when the pages end before every commit is listed', async () => {
       req.get(`${compare}?per_page=100&page=1`).reply(200, page(0, 3, 4));
-      const shas = await github.commitShasBetween('abc123', 'def456', 500);
+      const {shas} = await github.compareCommits('abc123', 'def456', 500);
       expect(shas).to.be.undefined;
+      req.done();
+    });
+
+    it('lists the changed files from the first page, with old names', async () => {
+      req
+        .get(`${compare}?per_page=100&page=1`)
+        .reply(
+          200,
+          page(0, 100, 501, [
+            {filename: 'src/a.ts'},
+            {filename: 'docs/b.md', previous_filename: 'charts/b.md'},
+          ])
+        );
+      const comparison = await github.compareCommits('abc123', 'def456', 500);
+      expect(comparison.shas).to.be.undefined;
+      expect(comparison.files).to.eql(['src/a.ts', 'docs/b.md', 'charts/b.md']);
+      req.done();
+    });
+
+    it('lists no files when the compare API may have cut the list short', async () => {
+      const files = [...Array(300).keys()].map(i => ({filename: `f${i}`}));
+      req
+        .get(`${compare}?per_page=100&page=1`)
+        .reply(200, page(0, 3, 3, files));
+      const comparison = await github.compareCommits('abc123', 'def456', 500);
+      expect(comparison.shas).lengthOf(3);
+      expect(comparison.files).to.be.undefined;
       req.done();
     });
   });

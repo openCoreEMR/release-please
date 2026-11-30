@@ -23,6 +23,8 @@ import {GitHubAPIError, FileNotFoundError} from './errors';
 
 const MAX_ISSUE_BODY_SIZE = 65536;
 const MAX_SLEEP_SECONDS = 20;
+// The compare API lists at most this many changed files.
+const MAX_COMPARE_FILES = 300;
 
 type OctokitType = InstanceType<typeof Octokit>;
 
@@ -53,6 +55,7 @@ import {
   ScmRelease,
   ScmTag,
   ScmUpdatePullRequestOptions,
+  CommitComparison,
 } from './scm';
 
 // Extract some types from the `request` package.
@@ -453,24 +456,28 @@ export class GitHub implements Scm {
   }
 
   /**
-   * The SHAs of the commits reachable from `headSha` but not from `baseSha`
-   * (`git log baseSha..headSha`), from the compare API.
+   * Compare `baseSha` with `headSha` through the compare API: the commits
+   * reachable from `headSha` but not from `baseSha` (`git log
+   * baseSha..headSha`), and every file the comparison changes.
    *
    * @param {string} baseSha The commit to exclude, with its ancestors
    * @param {string} headSha The commit to start from
    * @param {number} maxResults The most commits to list
-   * @returns {string[] | undefined} The SHAs, oldest first, or `undefined`
-   *   when there are more than `maxResults` or the comparison is incomplete
+   * @returns {CommitComparison} The comparison. Its `shas` are oldest first,
+   *   or `undefined` when there are more than `maxResults` or the listing is
+   *   incomplete. Its `files` are `undefined` when GitHub may have cut the
+   *   list short.
    * @throws {GitHubAPIError} on an API error
    */
-  commitShasBetween = wrapAsync(
+  compareCommits = wrapAsync(
     async (
       baseSha: string,
       headSha: string,
       maxResults: number
-    ): Promise<string[] | undefined> => {
+    ): Promise<CommitComparison> => {
       this.logger.debug(`Comparing commits ${baseSha}...${headSha}`);
       const shas: string[] = [];
+      let files: string[] | undefined;
       const perPage = 100;
       for (let page = 1; ; page++) {
         const {data} = await this.octokit.request(
@@ -483,21 +490,26 @@ export class GitHub implements Scm {
             page,
           }
         );
+        // A paginated comparison lists its changed files on the first page
+        // only, for the whole comparison.
+        if (page === 1) {
+          files = changedFiles(data.files);
+        }
         if (data.total_commits > maxResults) {
           this.logger.warn(
             `${data.total_commits} commits since ${baseSha}, more than ${maxResults}`
           );
-          return undefined;
+          return {files};
         }
         shas.push(...data.commits.map(commit => commit.sha));
         if (shas.length >= data.total_commits) {
-          return shas;
+          return {shas, files};
         }
         if (data.commits.length < perPage) {
           this.logger.warn(
             `Compare listed ${shas.length} of ${data.total_commits} commits since ${baseSha}`
           );
-          return undefined;
+          return {files};
         }
       }
     }
@@ -1207,6 +1219,23 @@ export const sleepInMs = (ms: number) =>
  * The commit's parent SHAs, or `undefined` when the query returned only
  * some of them, so that callers treat its ancestry as unknown.
  */
+/**
+ * The files a comparison changes, with the old name of each renamed file, or
+ * `undefined` when the compare API may have cut the list short.
+ */
+function changedFiles(
+  files?: {filename: string; previous_filename?: string}[]
+): string[] | undefined {
+  if (!files || files.length >= MAX_COMPARE_FILES) {
+    return undefined;
+  }
+  return files.flatMap(file =>
+    file.previous_filename
+      ? [file.filename, file.previous_filename]
+      : [file.filename]
+  );
+}
+
 function parentShas(commit: GraphQLCommit): string[] | undefined {
   const parents = commit.parents;
   if (!parents || parents.nodes.length < parents.totalCount) {
